@@ -25,10 +25,25 @@ information, patches with good inputs but no ``deep_coadd``. Optionally
 (``--detector-dataset``) also listed detectors without a given
 per-detector dataset.
 
+With ``--extend OLD_TRUTH``, extends an existing truth file instead, for
+a weekly with the same inputs after a pipeline change that alters which
+patches have coverage. It refuses if the inputs differ from the old
+truth's (that needs a new truth). It checks only the weekly's patch-bands
+that the old truth doesn't list, adds every one with a ``deep_coadd`` as
+expected or marginal (by the old truth's ``min_coverage``) and keeps the
+rest of the old truth, including its ``source_failures``. Expected
+patch-bands without a ``deep_coadd`` in the weekly are reported, and
+removed only with ``--remove-losses``. The result is written to a new
+file; the old one is left as it is.
+
 Run with the stack set up::
 
     python make_weekly_truth.py REPO COLLECTION \\
         -i DM-55677_COSMOS.ecsv DM-55677_EDFS.ecsv -o weekly_truth.yaml
+
+    python make_weekly_truth.py REPO COLLECTION \\
+        -i DM-55677_COSMOS.ecsv DM-55677_EDFS.ecsv \\
+        --extend weekly_truth_w_2026_48.yaml -o weekly_truth_w_2027_02.yaml
 
 Assumes LSSTCam's one-to-one exposure/visit IDs (one snap per visit).
 """
@@ -168,7 +183,14 @@ COVERAGE_BINS = (0.0, 0.001, 0.01, 0.05, 0.1, 0.5)
 
 
 def patches_with_data(
-    butler, dataset_type, collection, skymap_name, workers, min_coverage=0.0, coverage=None
+    butler,
+    dataset_type,
+    collection,
+    skymap_name,
+    workers,
+    min_coverage=0.0,
+    coverage=None,
+    skip=None,
 ):
     """Return {(tract, band): set of patches} with data.
 
@@ -180,7 +202,8 @@ def patches_with_data(
     ``coverage`` is a dict, it is filled with {(tract, band, patch):
     (number of good inputs, coverage or None)}. The nImages are read in
     ``workers`` threads, each with its own Butler clone (a Butler must not
-    be shared across threads).
+    be shared across threads). Patch-bands in ``skip``, a set of (tract,
+    band, patch), aren't checked or put in ``coverage``.
     """
     refs = list(query(butler, dataset_type, collection, where="skymap = name", bind={"name": skymap_name}))
     if len(refs) != 1:
@@ -194,7 +217,7 @@ def patches_with_data(
         (int(tract), str(band), int(patch))
         for tract, patch, band in zip(table["tract"][good], table["patch"][good], table["band"][good])
     )
-    to_check = sorted(n_inputs)
+    to_check = sorted(k for k in n_inputs if not skip or k not in skip)
     n_image_refs = {}
     for ref in query(
         butler, "deep_coadd_n_image", collection, where="skymap = name", bind={"name": skymap_name}
@@ -496,6 +519,139 @@ def build_truth(args):
     return truth
 
 
+def truth_visit_detectors(truth):
+    """Return {visit: set of detectors} from a truth file."""
+    sets = {name: set(dets) for name, dets in truth["detector_sets"].items()}
+    detectors = {}
+    for by_band in truth["visits"].values():
+        for by_set in by_band.values():
+            for name, visits in by_set.items():
+                for visit in visits:
+                    detectors[int(visit)] = sets[name]
+    return detectors
+
+
+def tree_patches(tree, patches_per_tract):
+    """Return {(tract, band): set of patches} from a truth file's tree."""
+    patches = {}
+    for tract, bands in (tree or {}).items():
+        for band, p in bands.items():
+            full = p == "all"
+            ids = set(range(patches_per_tract)) if full else {int(x) for x in p}
+            patches[(int(tract), str(band))] = ids
+    return patches
+
+
+def check_inputs(truth_detectors, input_detectors, truth_path):
+    """Exit if the input visit-detectors differ from the truth's."""
+    old = {(v, d) for v, ds in truth_detectors.items() for d in ds}
+    new = {(v, d) for v, ds in input_detectors.items() for d in ds}
+    if old == new:
+        return
+    lines = [f"The inputs differ from {truth_path}: make a new truth instead of extending it."]
+    for label, pairs in (("added", new - old), ("removed", old - new)):
+        if pairs:
+            n_visits = len({v for v, _ in pairs})
+            example = ", ".join(f"{v}/{d}" for v, d in sorted(pairs)[:5])
+            lines.append(f"  {label}: {len(pairs)} visit-detectors in {n_visits} visits, e.g. {example}")
+    sys.exit("\n".join(lines))
+
+
+def count(patches):
+    """Number of patch-bands in {(tract, band): set of patches}."""
+    return sum(len(p) for p in patches.values())
+
+
+def extend_truth(args):
+    """Return the old truth extended with a weekly's new patch-bands."""
+    old_path = Path(args.extend)
+    if Path(args.output).resolve() == old_path.resolve():
+        sys.exit("--output must differ from --extend: the old truth file is kept as it is.")
+    if not args.patch_inputs:
+        sys.exit("--extend needs --patch-inputs.")
+    with open(old_path) as f:
+        old = yaml.safe_load(f)
+    _, input_detectors = read_inputs(args.inputs)
+    check_inputs(truth_visit_detectors(old), input_detectors, old_path)
+
+    butler = Butler(args.repo)
+    collection = args.collection
+    skymap_name = old["skymap"]
+    patches_per_tract = old["patches_per_tract"]
+    min_coverage = old["min_coverage"]
+    print(f"Using {old_path}'s min_coverage, {min_coverage:g}.", file=sys.stderr)
+    expected = tree_patches(old["tracts"], patches_per_tract)
+    marginal = tree_patches(old.get("marginal"), patches_per_tract)
+    known = {(t, b, p) for tree in (expected, marginal) for (t, b), ps in tree.items() for p in ps}
+
+    coadds = defaultdict(set)
+    bind = {"name": skymap_name}
+    for ref in query(butler, "deep_coadd", collection, where="skymap = name", bind=bind):
+        d = ref.dataId
+        coadds[(int(d["tract"]), d["band"])].add(int(d["patch"]))
+    if not coadds:
+        sys.exit(f"No deep_coadd in {collection} for skymap {skymap_name}.")
+
+    # Only patch-bands the old truth doesn't list are checked; moves between
+    # expected and marginal are ignored, as in the weekly check.
+    coverage = {}
+    patches_with_data(
+        butler, args.patch_inputs, collection, skymap_name, args.workers, 0.0, coverage, skip=known
+    )
+    new_expected, new_marginal, _ = classify_patches(coverage, coadds, min_coverage)
+
+    def split_by_coadd(tree):
+        with_coadd, without = {}, {}
+        for key, ps in tree.items():
+            has = ps & coadds.get(key, set())
+            if has:
+                with_coadd[key] = has
+            if ps - has:
+                without[key] = ps - has
+        return with_coadd, without
+
+    add_expected, no_coadd_expected = split_by_coadd(new_expected)
+    add_marginal, no_coadd_marginal = split_by_coadd(new_marginal)
+    lost = {}
+    for key, ps in expected.items():
+        missing = ps - coadds.get(key, set())
+        if missing:
+            lost[key] = missing
+
+    for tree, additions in ((expected, add_expected), (marginal, add_marginal)):
+        for key, ps in additions.items():
+            tree.setdefault(key, set()).update(ps)
+    if args.remove_losses:
+        for key, ps in lost.items():
+            expected[key] -= ps
+            if not expected[key]:
+                del expected[key]
+
+    truth = dict(old)
+    truth["tracts"] = patch_tree(expected, patches_per_tract)
+    truth["marginal"] = patch_tree(marginal)
+    truth["extensions"] = [
+        *old.get("extensions", []),
+        {
+            "from": old_path.name,
+            "collection": collection,
+            "added_expected": count(add_expected),
+            "added_marginal": count(add_marginal),
+            "removed": count(lost) if args.remove_losses else 0,
+        },
+    ]
+
+    n_no_coadd = count(no_coadd_expected) + count(no_coadd_marginal)
+    print(f"{collection}, against {old_path}:")
+    print(f"  patch-bands not in the old truth, checked: {len(coverage)}")
+    print(f"  added as expected: {count(add_expected)}")
+    print(f"  added as marginal: {count(add_marginal)}")
+    print(f"  with data but no deep_coadd, not added: {n_no_coadd}")
+    action = "removed" if args.remove_losses else "kept (--remove-losses to remove)"
+    print(f"  expected patch-bands without a deep_coadd: {count(lost)}, {action}")
+    return truth
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -547,9 +703,23 @@ def main():
         help="Write each patch-band's good inputs, whether it has a deep_coadd, and its "
         "nImage coverage (blank if it has no deep_coadd_n_image) to this CSV.",
     )
+    parser.add_argument(
+        "--extend",
+        default=None,
+        metavar="OLD_TRUTH",
+        help="Extend this truth file with the weekly's new patch-bands instead of making a new "
+        "truth; refuses if the inputs differ. --min-coverage is taken from it.",
+    )
+    parser.add_argument(
+        "--remove-losses",
+        action="store_true",
+        help="With --extend, also remove expected patch-bands without a deep_coadd in the weekly.",
+    )
     args = parser.parse_args()
+    if args.remove_losses and not args.extend:
+        parser.error("--remove-losses needs --extend")
 
-    truth = build_truth(args)
+    truth = extend_truth(args) if args.extend else build_truth(args)
     with open(args.output, "w") as f:
         yaml.safe_dump(truth, f, sort_keys=False, default_flow_style=None, width=110)
     print(f"Wrote {args.output}")

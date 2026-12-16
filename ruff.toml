@@ -1,0 +1,24 @@
+# Ruff settings following the LSST stack (from analysis_tools' pyproject.toml).
+line-length = 110
+target-version = "py313"
+
+[lint]
+select = [
+    "E",  # pycodestyle
+    "F",  # pyflakes
+    "W",  # pycodestyle
+    "UP",  # pyupgrade
+    "I",  # isort
+]
+extend-select = [
+    "RUF100",  # Warn about unused noqa
+]
+
+[lint.isort]
+known-first-party = ["lsst"]
+
+[lint.pycodestyle]
+max-doc-length = 79
+
+[lint.pydocstyle]
+convention = "numpy"

@@ -24,9 +24,9 @@ truth files.
 ## Layout
 
 ```
-<instrument>/<pipeline>/metrics/<stack_tag>.yaml   metric snapshot (planned)
-<instrument>/<pipeline>/truth/<tag>.yaml           truth file for one weekly
-scripts/                                           truth-file scripts
+pipelines/<instrument>/<pipeline>/metrics/<stack_tag>.yaml   metric snapshot (planned)
+pipelines/<instrument>/<pipeline>/truth/<tag>.yaml           truth file for one weekly
+scripts/                                                     truth-file scripts
 ```
 
 Each weekly has its own truth file, even when it's an unchanged copy of the
@@ -88,7 +88,7 @@ file instead of making a new one:
 ```
 python scripts/make_weekly_truth.py REPO COLLECTION \
     -i DM-55677_COSMOS.ecsv DM-55677_EDFS.ecsv \
-    --extend LSSTCam/DRP/truth/w_2026_48.yaml -o weekly_truth.yaml -j 16
+    --extend pipelines/LSSTCam/DRP/truth/w_2026_48.yaml -o weekly_truth.yaml -j 16
 ```
 
 - It refuses if the input files' visit-detectors differ from the old
@@ -135,8 +135,8 @@ closer look. It takes the patch-bands from a truth file's `source_failures`
 2. Run `weekly_loss_report.py` with the draft, and `patch_inner_pixels.py` on
    any patch-bands with inputs but no coadd.
 3. Review the report, and edit the truth file if needed.
-4. Commit it as `<instrument>/<pipeline>/truth/<tag>.yaml`. Later weeklies
-   get copies of it.
+4. Commit it as `pipelines/<instrument>/<pipeline>/truth/<tag>.yaml`. Later
+   weeklies get copies of it.
 
 ## Development
 
